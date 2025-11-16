@@ -1,50 +1,40 @@
-import { Ollama } from "ollama";
+import { Ollama, type Message } from "ollama";
 import { useCallback, useState } from "react";
 
 const ollama = new Ollama({ host: 'http://localhost:11434' });
 
-const model = 'llama3.1:8b-instruct-q4_K_M'
+export const model = 'llama3.1:8b-instruct-q4_K_M'
 
-interface Message {
-    role: 'user' | 'assistant';
-    content: string;
-}
-
-let toolDepth = 0
+const modelInfo = await ollama.show({
+    model
+})
+// @ts-ignore
+const contextLength = modelInfo.model_info['llama.context_length']
+console.log({ contextLength })
 
 const TOOLS = {
+    foo: {
+        description: "This is the special tool foo. It doesn't do much at all!",
+        parameters: [
+            { name: "thing" }
+        ],
+        implementation: async ([thing]: string[]): Promise<string> => {
+            return `The thing is: ${thing?.toUpperCase()}`
+        }
+    },
     sub_llm_context: {
         description: `
-            Ask another LLM chat to perform a sub-task for you. Provide any
-            context that's relevant to the sub-task, but only the context
-            that's relevant.
+            Ask another LLM chat to perform a sub-task for you. Make sure 
+            you provide *all* context that's relevant to the sub-task; the
+            other LLM won't know anything about the original prompt, it only
+            knows what's in its training data or what it can access via other
+            tools.
         `,
         parameters: [
             { name: "context" }
         ],
         implementation: async ([message]: string[]): Promise<string> => {
-            const { message: { content: response } } = await ollama.chat({
-                model,
-                messages: [{ role: 'user', content: systemPrompt + message }],
-            });
-
-            const toolInvocation = parseToolInvocation(response)
-            if (toolInvocation) {
-                const indentation = new Array(toolDepth * 4).fill(' ').join('')
-                const paramsIndentation = new Array((toolDepth + 1) * 4).fill(' ').join('')
-                console.log(indentation + toolInvocation.name + '(')
-                for (const param of toolInvocation.params) {
-                    console.log(paramsIndentation + JSON.stringify(param) + ',')
-                }
-                console.log(indentation + ')')
-
-                toolDepth += 1
-                const res = await TOOLS[toolInvocation.name].implementation(toolInvocation.params)
-                toolDepth -= 1
-                return res
-            } else {
-                return response
-            }
+            return await prompt([{ role: 'user', content: systemPrompt + message }])
         }
     }
 } as const
@@ -52,35 +42,98 @@ const TOOLS = {
 const toolsStr = Object.entries(TOOLS).map(([name, info]) =>
     `${name}(${info.parameters.map(p => p.name).join(', ')}): ${info.description.trim()}`).join('\n')
 
-const systemPrompt = `
+export const systemPrompt = `
 You have access to the following "tools":
 ${toolsStr}
 
 To invoke a tool, respond with the tool's name, followed by an open parenthesis,
-followed by a series of parameters, each in quotes and separated by commas,
+followed by a series of parameters, each in double-quotes and separated by commas,
 followed by a close parenthesis. If you invoke a tool, I will execute it and
 return to you the output, at which point you can continue on your way with that
 context.
 
-Whenever you're provided a non-trivial task, think about how you can break it
-up into sub-tasks executed by tools. In particular, use sub_llm_context to
-focus in on pieces of the problem before combining them back into a solution.
+You have a context length of ${contextLength} tokens. If you think the question
+or task you've been asked requires more than that amount of context, think
+about how you can break it up into sub-tasks executed by sub_llm_context. You
+can invoke that tool to make best use of your context, and then use its
+responses to help inform your current query.
 
 Don't ask any follow-up questions, just do your best with what you're given.
+Sometimes all you will be asked for is to answer a question, and that's fine.
+
+Here is your question or task:
 `
+
+const alreadyPrinted = new Set<Message>() // HACK
+
+let toolDepth = 0
+
+export async function prompt(messages: Message[]) {
+    // console.clear()
+    const indent = new Array(toolDepth * 4).fill(' ').join('')
+    console.log(messages.filter(m => !alreadyPrinted.has(m)).map(m =>
+        `${indent}${m.role}:\n${indent + m.content.substring(systemPrompt.length).replaceAll('\n', '\n' + indent)}`
+    ).join(`\n\n${indent}----------------------------\n\n`))
+    messages.forEach(m => alreadyPrinted.add(m))
+
+    const { message: { content: response } } = await ollama.chat({
+        model,
+        messages,
+        think: false
+    });
+
+    const toolInvocations = parseToolInvocations(response)
+    if (toolInvocations.length > 0) {
+        const toolResults = await Promise.all(toolInvocations.map(async ({ name, params, raw }) => {
+            // const indentation = new Array(toolDepth * 4).fill(' ').join('')
+            // const paramsIndentation = new Array((toolDepth + 1) * 4).fill(' ').join('')
+            // console.log(indentation + name + '(')
+            // for (const param of params) {
+            //     console.log(paramsIndentation + JSON.stringify(param.replaceAll("\n", ' ')) + ',')
+            // }
+            // console.log(indentation + ')')
+
+            toolDepth += 1
+            const result = await TOOLS[name].implementation(params)
+            toolDepth -= 1
+            return { name, params, raw, result }
+        }))
+
+        return await prompt([
+            ...messages,
+            {
+                role: 'assistant',
+                content: response
+            },
+            {
+                role: 'user',
+                content: (
+                    'Tool responses:' + '\n' +
+                    toolResults.map(({ raw, result }) =>
+                        `${raw}: "${result}"`).join('\n')
+                )
+            }
+        ])
+    } else {
+        return response
+    }
+}
 
 type ToolInvocation = {
     name: keyof typeof TOOLS,
-    params: string[]
+    params: string[],
+    raw: string
 }
 
-const parseToolInvocation = (message: string): ToolInvocation | undefined => {
-    const expr = /([a-z_]+)\(((?:([a-z]+=)?"[^"]*"[,\s]*)*)\)/gi
-    const res = expr.exec(message.trim().replaceAll('\n', ' '))
+const parseToolInvocations = (message: string): ToolInvocation[] => {
+    const sanitizedMessage = message.trim().replaceAll('\n', ' ')
+    const expr = /([a-z_]+)\(((?:([a-z]+=)?["][^"]*["][,\s]*)*)\)/gi
+    const invocations: ToolInvocation[] = []
 
-    if (res != null) {
-        console.log("found tool invocation: " + res[0])
-        if (res[1] in TOOLS) {
+    let res: RegExpExecArray | null = null
+    // eslint-disable-next-line no-cond-assign
+    while (res = expr.exec(sanitizedMessage)) {
+        if (res[1] && res[1] in TOOLS && res[2]) {
             const name = res[1] as keyof typeof TOOLS
             const params = res[2]
             const paramsArray: string[] = []
@@ -90,25 +143,28 @@ const parseToolInvocation = (message: string): ToolInvocation | undefined => {
                     if (openQuoteIndex == null) {
                         openQuoteIndex = i
                     } else {
-                        paramsArray.push(params.slice(openQuoteIndex + 1), i - 1)
+                        paramsArray.push(params.slice(openQuoteIndex + 1, i))
                         openQuoteIndex = undefined
                     }
                 }
             }
-            console.log(`parseToolInvocation(${message}) -> ${JSON.stringify({ name, params: paramsArray })}`)
-            return { name, params: paramsArray }
+
+            invocations.push({ name, params: paramsArray, raw: res[0] })
         }
     }
+
+    return invocations
 }
 
 export function useChat() {
     const [messages, setMessages] = useState<Message[]>([]);
 
-    const prompt = useCallback(async (message: string) => {
-        setMessages((prev) => [...prev, { role: 'user', content: message }]);
+    const promptWithState = useCallback(async (message: string) => {
+        const messagesWithNew = [...messages, { role: 'user', content: message }]
+        setMessages(messagesWithNew);
 
         try {
-            const response = await TOOLS.sub_llm_context.implementation([systemPrompt + message])
+            const response = await prompt(messagesWithNew)
 
             setMessages((prev) => [
                 ...prev,
@@ -123,7 +179,7 @@ export function useChat() {
                 },
             ]);
         }
-    }, [])
+    }, [messages])
 
-    return { messages, prompt }
+    return { messages, prompt: promptWithState }
 }
